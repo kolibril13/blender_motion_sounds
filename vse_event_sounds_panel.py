@@ -120,7 +120,7 @@ class VSE_PG_EventSoundSettings(PropertyGroup):
     # Crossing speed volume settings
     speed_volume_softer: FloatProperty(
         name="Softer",
-        description="Volume for the slowest Z-crossings",
+        description="Volume for the slowest crossings or estimated impacts",
         default=0.3,
         min=0.0,
         max=1.0,
@@ -129,7 +129,7 @@ class VSE_PG_EventSoundSettings(PropertyGroup):
     
     speed_volume_louder: FloatProperty(
         name="Louder",
-        description="Volume for the fastest Z-crossings",
+        description="Volume for the fastest crossings or estimated impacts",
         default=1.0,
         min=0.0,
         max=1.0,
@@ -139,7 +139,7 @@ class VSE_PG_EventSoundSettings(PropertyGroup):
     # Camera distance volume settings
     camera_volume_softer: FloatProperty(
         name="Softer",
-        description="Volume for bones farthest from camera",
+        description="Volume for motion events farthest from the camera",
         default=0.3,
         min=0.0,
         max=1.0,
@@ -148,7 +148,7 @@ class VSE_PG_EventSoundSettings(PropertyGroup):
     
     camera_volume_louder: FloatProperty(
         name="Louder",
-        description="Volume for bones nearest to camera",
+        description="Volume for motion events nearest to the camera",
         default=1.0,
         min=0.0,
         max=1.0,
@@ -171,6 +171,47 @@ class VSE_PG_EventSoundSettings(PropertyGroup):
         subtype='FACTOR',
     )
     
+    z_crossing_source: EnumProperty(
+        name="Source",
+        description="Objects or bones to monitor for motion events",
+        items=[
+            ('ARMATURE', "Armature", "Monitor bones in an armature", 'ARMATURE_DATA', 0),
+            ('SELECTED_RIGID_BODIES', "Selected Rigid Bodies", "Monitor selected objects with rigid-body settings", 'RESTRICT_SELECT_OFF', 1),
+            ('RIGID_BODY_WORLD', "Rigid Body World", "Monitor objects in the scene's Rigid Body World", 'PHYSICS', 2),
+        ],
+        default='ARMATURE',
+    )
+
+    use_impact_power_volume: BoolProperty(
+        name="Impact Power → Volume",
+        description="Louder sounds for faster estimated rigid-body impacts",
+        default=True,
+    )
+
+    rigid_body_detection_mode: EnumProperty(
+        name="Detection Mode",
+        description="Motion measurement used to trigger rigid-body sounds",
+        items=[
+            ('VELOCITY', "Velocity", "Trigger when object speed crosses the velocity threshold", 'ORIENTATION_GLOBAL', 0),
+            ('ACCELERATION_CHANGE', "Acceleration Change", "Trigger when frame-to-frame velocity change crosses the acceleration threshold", 'FORCE', 1),
+        ],
+        default='ACCELERATION_CHANGE',
+    )
+
+    rigid_body_velocity_threshold: FloatProperty(
+        name="Velocity Threshold",
+        description="Minimum speed to trigger a sound, in Blender units per second",
+        default=3.0,
+        min=0.001,
+    )
+
+    rigid_body_acceleration_threshold: FloatProperty(
+        name="Acceleration Change Threshold",
+        description="Minimum acceleration to trigger a sound, in Blender units per second squared",
+        default=8.0,
+        min=0.001,
+    )
+
     # Armature/Bone Collection settings
     z_crossing_armature: EnumProperty(
         name="Armature",
@@ -229,35 +270,35 @@ def apply_strip_color_by_channel(strip, channel):
         strip.color_tag = f'COLOR_{tag_index:02d}'
 
 
-def get_bone_color_index(bone_name, bone_color_map):
-    """Get a consistent color index for a bone name.
+def get_source_color_index(source_name, source_color_map):
+    """Get a consistent color index for a motion source name.
     
-    Bones are assigned colors in the order they first appear.
-    Each unique bone gets a different color (cycling through 9 colors).
+    Sources are assigned colors in the order they first appear.
+    Each unique source gets a different color (cycling through 9 colors).
     
     Args:
-        bone_name: The name of the bone
-        bone_color_map: A dict mapping bone names to color indices (modified in place)
+        source_name: The name of a bone or object
+        source_color_map: A dict mapping source names to color indices (modified in place)
     
     Returns:
         Color index (1-9) for use with Blender's COLOR_01 through COLOR_09
     """
-    if bone_name not in bone_color_map:
+    if source_name not in source_color_map:
         # Assign next available color index (1-9, cycling)
-        next_index = (len(bone_color_map) % 9) + 1
-        bone_color_map[bone_name] = next_index
+        next_index = (len(source_color_map) % 9) + 1
+        source_color_map[source_name] = next_index
     
-    return bone_color_map[bone_name]
+    return source_color_map[source_name]
 
 
-def apply_strip_color_by_bone(strip, bone_name, bone_color_map):
-    """Apply a color tag to a strip based on the bone name.
+def apply_strip_color_by_source(strip, source_name, source_color_map):
+    """Apply a color tag to a strip based on its motion source.
     
-    Each unique bone gets a consistent color across all its strips.
+    Each unique source gets a consistent color across all its strips.
     """
     # Blender 4.0+ uses color_tag (enum) with COLOR_01 through COLOR_09
     if hasattr(strip, 'color_tag'):
-        tag_index = get_bone_color_index(bone_name, bone_color_map)
+        tag_index = get_source_color_index(source_name, source_color_map)
         strip.color_tag = f'COLOR_{tag_index:02d}'
 
 
@@ -274,6 +315,24 @@ def get_random_volume(base_volume, randomness):
     # At randomness=1, min_volume=0. At randomness=0, min_volume=base_volume
     min_volume = base_volume * (1.0 - randomness)
     return random.uniform(min_volume, base_volume)
+
+
+def measure_rigid_body_motion(mode, velocity, previous_velocity, frame_rate):
+    """Measure speed or acceleration from sampled rigid-body positions."""
+    if mode == 'VELOCITY':
+        return velocity.length
+    if previous_velocity is None:
+        return None
+    return (velocity - previous_velocity).length * frame_rate
+
+
+def threshold_crossed(value, threshold, armed):
+    """Trigger once per excursion above a threshold, then re-arm below it."""
+    if value is None:
+        return False, armed
+    if value < threshold:
+        return False, True
+    return armed, False
 
 
 def get_sequencer_scene(context):
@@ -395,7 +454,7 @@ def separate_overlapping_strips(strips, base_channel):
 
 
 class VSE_OT_AddSoundsAtZCrossings(Operator):
-    """Scan timeline for bones crossing Z threshold and add sounds at those frames"""
+    """Scan timeline for motion events and add sounds at those frames"""
     bl_idname = "vse_event.add_sounds_at_z_crossings"
     bl_label = "Add Sounds at Z Crossings"
     bl_options = {'REGISTER', 'UNDO'}
@@ -435,28 +494,56 @@ class VSE_OT_AddSoundsAtZCrossings(Operator):
     
     def execute(self, context):
         settings = context.scene.vse_event_sound_settings
+        scene = context.scene
+        source_mode = settings.z_crossing_source
         armature_name = settings.z_crossing_armature
         direction = settings.z_crossing_direction
-        use_speed = settings.use_speed_volume
+        use_speed = (
+            settings.use_speed_volume
+            if source_mode == 'ARMATURE'
+            else settings.use_impact_power_volume
+        )
         use_camera = settings.use_camera_volume_pan
+        armature_obj = None
+        rigid_body_objects = []
         
         # Validate camera if camera volume & pan is enabled
         camera_obj = None
         if use_camera:
-            camera_obj = context.scene.camera
+            camera_obj = scene.camera
             if not camera_obj:
                 self.report({'ERROR'}, "No active camera in scene. Set a camera or disable Camera Distance → Volume & Pan.")
                 return {'CANCELLED'}
         
-        # Check if armature exists
-        if armature_name == 'NONE' or armature_name not in bpy.data.objects:
-            self.report({'ERROR'}, "Please select a valid armature")
-            return {'CANCELLED'}
-        
-        armature_obj = bpy.data.objects[armature_name]
-        if armature_obj.type != 'ARMATURE':
-            self.report({'ERROR'}, f"'{armature_name}' is not an armature")
-            return {'CANCELLED'}
+        if source_mode == 'ARMATURE':
+            if armature_name == 'NONE' or armature_name not in bpy.data.objects:
+                self.report({'ERROR'}, "Please select a valid armature")
+                return {'CANCELLED'}
+
+            armature_obj = bpy.data.objects[armature_name]
+            if armature_obj.type != 'ARMATURE':
+                self.report({'ERROR'}, f"'{armature_name}' is not an armature")
+                return {'CANCELLED'}
+        else:
+            if source_mode == 'SELECTED_RIGID_BODIES':
+                candidate_objects = context.selected_objects
+            else:
+                rigid_body_world = scene.rigidbody_world
+                if not rigid_body_world or not rigid_body_world.collection:
+                    self.report({'ERROR'}, "The scene has no Rigid Body World collection")
+                    return {'CANCELLED'}
+                candidate_objects = rigid_body_world.collection.all_objects
+
+            rigid_body_objects = [
+                obj for obj in candidate_objects
+                if obj.rigid_body and obj.rigid_body.enabled
+            ]
+            if not rigid_body_objects:
+                if source_mode == 'SELECTED_RIGID_BODIES':
+                    self.report({'ERROR'}, "Select at least one enabled rigid-body object")
+                else:
+                    self.report({'ERROR'}, "The Rigid Body World collection has no enabled rigid-body objects")
+                return {'CANCELLED'}
         
         # Get the sound folder and selection mode
         sound_folder = bpy.path.abspath(settings.sound_folder)
@@ -492,90 +579,127 @@ class VSE_OT_AddSoundsAtZCrossings(Operator):
             return {'CANCELLED'}
         
         # Get timeline range
-        scene = context.scene
         frame_start = scene.frame_start
         frame_end = scene.frame_end
         
         # Store current frame to restore later
         original_frame = scene.frame_current
         
-        # Get bones to monitor
-        bone_collection_name = settings.z_crossing_bone_collection
-        bone_names = self.get_bones_in_collection(armature_obj, bone_collection_name)
-        
-        if not bone_names:
-            if bone_collection_name == 'SELECTED':
-                self.report({'ERROR'}, "No bones selected. Select bones in Pose Mode first.")
-            else:
-                self.report({'ERROR'}, f"No bones found in bone collection '{bone_collection_name}'")
-            return {'CANCELLED'}
-        
-        # Get pose bones references once
-        pose_bones = [armature_obj.pose.bones[name] for name in bone_names if name in armature_obj.pose.bones]
-        
-        if not pose_bones:
-            self.report({'ERROR'}, "No valid pose bones found")
-            return {'CANCELLED'}
-        
-        # Find all Z-crossing frames with their crossing speeds and bone names
-        # Dict: frame -> (speed, bone_name) - keeps the fastest crossing per frame
         crossing_data = {}
-        
-        # Track previous Z positions for each bone
-        prev_z = {bone.name: None for bone in pose_bones}
-        threshold = settings.z_crossing_threshold
-        
-        # Store position data for camera-based volume & pan calculations
-        crossing_positions = {}  # frame -> (bone_world_pos, camera_matrix)
-        
-        # Single pass through timeline - evaluate all bones at each frame
-        for frame in range(frame_start, frame_end + 1):
-            scene.frame_set(frame)
+        crossing_positions = {}
+        if source_mode == 'ARMATURE':
+            bone_collection_name = settings.z_crossing_bone_collection
+            bone_names = self.get_bones_in_collection(armature_obj, bone_collection_name)
             
-            # Get world matrix once per frame
-            world_matrix = armature_obj.matrix_world
+            if not bone_names:
+                if bone_collection_name == 'SELECTED':
+                    self.report({'ERROR'}, "No bones selected. Select bones in Pose Mode first.")
+                else:
+                    self.report({'ERROR'}, f"No bones found in bone collection '{bone_collection_name}'")
+                return {'CANCELLED'}
             
-            # Check all bones at this frame
-            for pose_bone in pose_bones:
-                tail_world = world_matrix @ pose_bone.tail
-                world_z = tail_world.z
-                bone_prev_z = prev_z[pose_bone.name]
+            pose_bones = [armature_obj.pose.bones[name] for name in bone_names if name in armature_obj.pose.bones]
+            if not pose_bones:
+                self.report({'ERROR'}, "No valid pose bones found")
+                return {'CANCELLED'}
+
+            prev_z = {bone.name: None for bone in pose_bones}
+            threshold = settings.z_crossing_threshold
+            for frame in range(frame_start, frame_end + 1):
+                scene.frame_set(frame)
+                world_matrix = armature_obj.matrix_world
                 
-                # Inline crossing check for speed
-                if bone_prev_z is not None:
-                    if direction == 'BOTH':
-                        crossed = (bone_prev_z < threshold and world_z >= threshold) or (bone_prev_z > threshold and world_z <= threshold)
-                    elif direction == 'UP':
-                        crossed = bone_prev_z < threshold and world_z >= threshold
-                    else:  # DOWN
-                        crossed = bone_prev_z > threshold and world_z <= threshold
+                for pose_bone in pose_bones:
+                    tail_world = world_matrix @ pose_bone.tail
+                    world_z = tail_world.z
+                    bone_prev_z = prev_z[pose_bone.name]
                     
-                    if crossed:
-                        # Calculate crossing speed (absolute Z delta per frame)
-                        crossing_speed = abs(world_z - bone_prev_z)
-                        # Keep the maximum speed if multiple bones cross at the same frame
-                        if frame not in crossing_data or crossing_speed > crossing_data[frame][0]:
-                            crossing_data[frame] = (crossing_speed, pose_bone.name)
+                    if bone_prev_z is not None:
+                        if direction == 'BOTH':
+                            crossed = (bone_prev_z < threshold and world_z >= threshold) or (bone_prev_z > threshold and world_z <= threshold)
+                        elif direction == 'UP':
+                            crossed = bone_prev_z < threshold and world_z >= threshold
+                        else:
+                            crossed = bone_prev_z > threshold and world_z <= threshold
+
+                        if crossed:
+                            crossing_speed = abs(world_z - bone_prev_z)
+                            if frame not in crossing_data or crossing_speed > crossing_data[frame][0]:
+                                crossing_data[frame] = (crossing_speed, pose_bone.name)
+                                if use_camera:
+                                    crossing_positions[frame] = (
+                                        tail_world.copy(),
+                                        camera_obj.matrix_world.copy(),
+                                    )
+
+                    prev_z[pose_bone.name] = world_z
+
+            if bone_collection_name == 'ALL':
+                source_name = "all bones"
+            elif bone_collection_name == 'SELECTED':
+                source_name = f"{len(bone_names)} selected bones"
+            else:
+                source_name = f"bones in '{bone_collection_name}'"
+        else:
+            if source_mode == 'SELECTED_RIGID_BODIES':
+                source_name = f"{len(rigid_body_objects)} selected rigid bodies"
+            else:
+                source_name = f"{len(rigid_body_objects)} rigid bodies in the Rigid Body World"
+
+            previous_positions = {obj.name: None for obj in rigid_body_objects}
+            previous_velocities = {obj.name: None for obj in rigid_body_objects}
+            event_armed = {obj.name: True for obj in rigid_body_objects}
+            frame_rate = scene.render.fps / scene.render.fps_base
+            detection_mode = settings.rigid_body_detection_mode
+            if detection_mode == 'VELOCITY':
+                detection_threshold = settings.rigid_body_velocity_threshold
+            else:
+                detection_threshold = settings.rigid_body_acceleration_threshold
+
+            for frame in range(frame_start, frame_end + 1):
+                scene.frame_set(frame)
+                depsgraph = context.evaluated_depsgraph_get()
+                camera_matrix = camera_obj.matrix_world.copy() if use_camera else None
+
+                for obj in rigid_body_objects:
+                    evaluated_obj = obj.evaluated_get(depsgraph)
+                    world_position = evaluated_obj.matrix_world.translation.copy()
+                    previous_position = previous_positions[obj.name]
+
+                    if previous_position is not None:
+                        outgoing_velocity = (world_position - previous_position) * frame_rate
+                        incoming_velocity = previous_velocities[obj.name]
+                        event_strength = measure_rigid_body_motion(
+                            detection_mode,
+                            outgoing_velocity,
+                            incoming_velocity,
+                            frame_rate,
+                        )
+                        triggered, event_armed[obj.name] = threshold_crossed(
+                            event_strength,
+                            detection_threshold,
+                            event_armed[obj.name],
+                        )
+                        if triggered and (
+                            frame not in crossing_data
+                            or event_strength > crossing_data[frame][0]
+                        ):
+                            crossing_data[frame] = (event_strength, obj.name)
                             if use_camera:
                                 crossing_positions[frame] = (
-                                    tail_world.copy(),
-                                    camera_obj.matrix_world.copy(),
+                                    world_position,
+                                    camera_matrix,
                                 )
-                
-                prev_z[pose_bone.name] = world_z
+                        previous_velocities[obj.name] = outgoing_velocity
+
+                    previous_positions[obj.name] = world_position
         
         # Restore original frame
         scene.frame_set(original_frame)
         
-        if bone_collection_name == 'ALL':
-            source_name = "all bones"
-        elif bone_collection_name == 'SELECTED':
-            source_name = f"{len(bone_names)} selected bones"
-        else:
-            source_name = f"bones in '{bone_collection_name}'"
-        
         if not crossing_data:
-            self.report({'WARNING'}, f"No Z crossings found for {source_name}")
+            event_name = "Z crossings" if source_mode == 'ARMATURE' else "estimated impacts"
+            self.report({'WARNING'}, f"No {event_name} found for {source_name}")
             return {'CANCELLED'}
         
         # Sort frames and normalize speeds
@@ -625,21 +749,18 @@ class VSE_OT_AddSoundsAtZCrossings(Operator):
         # Find the first completely empty channel for this import batch
         base_channel = find_next_available_channel(sed)
         
-        # Insert sounds at crossing frames
+        # Insert sounds at detected motion events
         inserted_count = 0
         new_strips = []
         use_randomness = settings.use_volume_randomness
         volume_randomness = settings.volume_randomness
         
-        # Track bone colors - each unique bone gets a consistent color
-        bone_color_map = {}
-        # Track which bone each strip belongs to (for reapplying colors after channel separation)
-        strip_bone_map = {}
+        source_color_map = {}
+        strip_source_map = {}
         
         for frame in crossing_frames:
             try:
-                # Get the bone name that triggered this crossing
-                crossing_speed, bone_name = crossing_data[frame]
+                event_speed, source_item_name = crossing_data[frame]
                 
                 # Determine which sound file to use
                 if selection_mode == 'RANDOM' and available_sound_files:
@@ -652,19 +773,17 @@ class VSE_OT_AddSoundsAtZCrossings(Operator):
                 volume = 1.0
                 
                 if use_speed:
-                    # Speed: faster crossing → louder
                     if speed_range > 0:
-                        speed_factor = (crossing_speed - min_speed) / speed_range
+                        speed_factor = (event_speed - min_speed) / speed_range
                     else:
                         speed_factor = 1.0
                     speed_vol = settings.speed_volume_softer + speed_factor * (settings.speed_volume_louder - settings.speed_volume_softer)
                     volume *= speed_vol
                 
                 if use_camera:
-                    # Camera distance: closer → louder
-                    bone_pos, cam_matrix = crossing_positions[frame]
+                    event_pos, cam_matrix = crossing_positions[frame]
                     cam_pos = cam_matrix.translation
-                    distance = (bone_pos - cam_pos).length
+                    distance = (event_pos - cam_pos).length
                     if distance_range > 0:
                         camera_factor = 1.0 - (distance - min_distance) / distance_range
                     else:
@@ -672,9 +791,9 @@ class VSE_OT_AddSoundsAtZCrossings(Operator):
                     cam_vol = settings.camera_volume_softer + camera_factor * (settings.camera_volume_louder - settings.camera_volume_softer)
                     volume *= cam_vol
                     
-                    # Pan: project bone position into camera's local space
+                    # Pan: project event position into camera's local space
                     cam_inv = cam_matrix.inverted()
-                    local_pos = cam_inv @ bone_pos
+                    local_pos = cam_inv @ event_pos
                     # In camera space: X = right, -Z = forward
                     depth = -local_pos.z
                     if depth > 0:
@@ -698,9 +817,9 @@ class VSE_OT_AddSoundsAtZCrossings(Operator):
                         pan_str = f"R{int(abs(pan) * 100)}"
                     else:
                         pan_str = "C"
-                    strip_display_name = f"{bone_name}_v{volume_percent}_{pan_str}"
+                    strip_display_name = f"{source_item_name}_v{volume_percent}_{pan_str}"
                 else:
-                    strip_display_name = f"{bone_name}_v{volume_percent}"
+                    strip_display_name = f"{source_item_name}_v{volume_percent}"
                 
                 strip = add_sound_strip(
                     sed,
@@ -710,11 +829,9 @@ class VSE_OT_AddSoundsAtZCrossings(Operator):
                     frame_start=frame
                 )
                 
-                # Apply color based on the bone name (each bone gets a unique color)
-                apply_strip_color_by_bone(strip, bone_name, bone_color_map)
+                apply_strip_color_by_source(strip, source_item_name, source_color_map)
                 
-                # Track which bone this strip belongs to
-                strip_bone_map[strip] = bone_name
+                strip_source_map[strip] = source_item_name
                 
                 # Apply the calculated volume and pan
                 if hasattr(strip, 'volume'):
@@ -730,12 +847,16 @@ class VSE_OT_AddSoundsAtZCrossings(Operator):
         # Separate overlapping strips onto different channels (starting from base_channel)
         if new_strips:
             separate_overlapping_strips(new_strips, base_channel)
-            # Reapply bone-based colors after channel separation (strips may have moved)
             for strip in new_strips:
-                if strip in strip_bone_map:
-                    apply_strip_color_by_bone(strip, strip_bone_map[strip], bone_color_map)
+                if strip in strip_source_map:
+                    apply_strip_color_by_source(
+                        strip,
+                        strip_source_map[strip],
+                        source_color_map,
+                    )
         
-        self.report({'INFO'}, f"Added {inserted_count} sounds at Z-crossing frames (channel {base_channel}+)")
+        event_name = "Z-crossing" if source_mode == 'ARMATURE' else "estimated impact"
+        self.report({'INFO'}, f"Added {inserted_count} sounds for {event_name} events (channel {base_channel}+)")
         return {'FINISHED'}
 
 
@@ -848,8 +969,8 @@ class VSE_PT_MotionSoundsPanel(Panel):
 
 
 class VSE_PT_SpeedVolumePanel(Panel):
-    """Sub-panel to enable crossing-speed based volume"""
-    bl_label = "Crossing Speed → Volume"
+    """Sub-panel to enable motion-speed based volume"""
+    bl_label = "Crossing / Impact Speed → Volume"
     bl_idname = "VSE_PT_speed_volume_panel"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
@@ -859,16 +980,25 @@ class VSE_PT_SpeedVolumePanel(Panel):
 
     def draw_header(self, context):
         settings = context.scene.vse_event_sound_settings
-        self.layout.prop(settings, "use_speed_volume", text="")
+        property_name = (
+            "use_speed_volume"
+            if settings.z_crossing_source == 'ARMATURE'
+            else "use_impact_power_volume"
+        )
+        self.layout.prop(settings, property_name, text="")
 
     def draw(self, context):
         layout = self.layout
         settings = context.scene.vse_event_sound_settings
-        layout.active = settings.use_speed_volume
+        layout.active = (
+            settings.use_speed_volume
+            if settings.z_crossing_source == 'ARMATURE'
+            else settings.use_impact_power_volume
+        )
 
         col = layout.column(align=True)
-        col.prop(settings, "speed_volume_softer", text="Softer (slowest)", slider=True)
-        col.prop(settings, "speed_volume_louder", text="Louder (fastest)", slider=True)
+        col.prop(settings, "speed_volume_softer", text="Softer (lower motion)", slider=True)
+        col.prop(settings, "speed_volume_louder", text="Louder (higher motion)", slider=True)
 
 
 class VSE_PT_CameraVolumePanPanel(Panel):
@@ -921,8 +1051,8 @@ class VSE_PT_RandomizeVolumePanel(Panel):
 
 
 class VSE_PT_ZCrossingPanel(Panel):
-    """Sub-panel for Z-crossing sound triggers"""
-    bl_label = "Trigger on Z-Crossing"
+    """Sub-panel for motion-event sound triggers"""
+    bl_label = "Motion Event Source"
     bl_idname = "VSE_PT_z_crossing_panel"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
@@ -935,20 +1065,26 @@ class VSE_PT_ZCrossingPanel(Panel):
         settings = context.scene.vse_event_sound_settings
         
         col = layout.column(align=True)
+        col.prop(settings, "z_crossing_source", text="Source")
         
-        # Armature selector
-        col.prop(settings, "z_crossing_armature", text="Armature")
-        
-        # Bone collection selector
-        col.prop(settings, "z_crossing_bone_collection", text="Bones")
-        
-        col.separator()
-        
-        # Direction selector
-        col.prop(settings, "z_crossing_direction", text="Direction")
-        
-        # Z threshold
-        col.prop(settings, "z_crossing_threshold", text="Z Threshold")
+        if settings.z_crossing_source == 'ARMATURE':
+            col.prop(settings, "z_crossing_armature", text="Armature")
+            col.prop(settings, "z_crossing_bone_collection", text="Bones")
+            col.separator()
+            col.prop(settings, "z_crossing_direction", text="Direction")
+            col.prop(settings, "z_crossing_threshold", text="Z Threshold")
+        else:
+            if settings.z_crossing_source == 'SELECTED_RIGID_BODIES':
+                col.label(text="Select rigid-body objects in the viewport")
+            col.prop(settings, "rigid_body_detection_mode", text="Detect by")
+            if settings.rigid_body_detection_mode == 'VELOCITY':
+                col.prop(settings, "rigid_body_velocity_threshold")
+            else:
+                col.prop(settings, "rigid_body_acceleration_threshold")
+            col.label(
+                text="Triggers once when the threshold is crossed",
+                icon='INFO',
+            )
         
         layout.separator()
         
@@ -957,7 +1093,7 @@ class VSE_PT_ZCrossingPanel(Panel):
         row.scale_y = 1.3
         row.operator(
             VSE_OT_AddSoundsAtZCrossings.bl_idname,
-            text="Add Sounds at Crossings",
+            text="Add Sounds at Events",
             icon='ADD'
         )
 
